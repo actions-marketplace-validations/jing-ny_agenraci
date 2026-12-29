@@ -11,6 +11,19 @@
 > AgenRACI is one plain-language file that answers that up front, for every kind
 > of action: who may do it, who signs off, and who owns the outcome.
 
+**Current development focus:** three maintainer trials of the GitHub approval
+verification that v0.3.0 delivers. See the [next-round plan](PLAN.md) and
+[contributor entry points](CONTRIBUTING.md#current-contribution-priorities).
+
+**Current verification limitations:** since v0.3.0, the checker judges each gated action
+path by path against the designated approvers, and judges who can bypass the review
+([#80](https://github.com/jing-ny/agenraci/issues/80)), as the
+[contract](docs/verification-contract.md) defines. Reading branch protection and bypass
+lists needs an admin-level token; with the default workflow token a live check reports
+`incomplete`, never a pass. Releases before v0.3.0 compared selected protection settings
+and owner names mentioned anywhere in CODEOWNERS, so a pass from them does not establish
+path-specific approval or the designated gate approver.
+
 For decades, teams have used **RACI** — a simple chart of who is *Responsible,
 Accountable, Consulted, and Informed* for each kind of work. RACI quietly assumes
 a person starts every task. AI agents break that assumption: they can act on
@@ -52,8 +65,27 @@ shows what to literally write, mapping graph nodes → roles → accountable own
 
 ## See it catch a gap
 
-A charter where two roles both think they're accountable for shipping code — the
-checker catches it (rule **R1**), and the one-line fix passes:
+**An approval that is not actually required.** The charter says an AI agent's deploy
+changes need Alice's approval. One line appended to CODEOWNERS (`*.yml @bob`) quietly
+makes Bob the only owner of every `deploy/*.yml` file, because GitHub uses the last
+matching rule. `verify` reads an offline snapshot of the settings and names the rule
+(excerpt; this needs AgenRACI from `main`, not yet released):
+
+<!-- excerpt: 02-override-gap.json -->
+```text
+$ agenraci verify docs/demo/approval-gap/charter.yaml --settings docs/demo/approval-gap/02-override-gap.json
+  ✗ drift change_deploy_config
+      - drift: a change to `deploy/.yml` (in `/deploy/`): CODEOWNERS line 4 (*.yml) lists @bob, who is not an eligible approver, so @bob can satisfy code-owner review.
+DRIFT — 1 action(s) are not enforced the way the charter declares.
+```
+
+The [approval-gap walkthrough](docs/demo/approval-gap/) runs offline in a minute: the
+intended policy, the evidence, the finding, the reviewed correction, and an
+`incomplete` case. It checks a snapshot you supply, not your live repo, and it does
+not block anything at runtime.
+
+**A charter that contradicts itself.** Two roles both think they're accountable for
+shipping code — the checker catches it (rule **R1**), and the one-line fix passes:
 
 ![AgenRACI catching a two-accountable conflict, then passing once fixed](docs/demo/demo.gif)
 
@@ -72,20 +104,14 @@ Full walkthrough + a recordable GIF script: [`docs/demo/`](docs/demo/).
 
 ## What AgenRACI is (and isn't) yet
 
-**Today, AgenRACI helps you write the charter and checks that it holds together.**
-You get:
+**Today, AgenRACI validates charters, generates configuration scaffolds, and checks
+whether GitHub enforces each gated action's approval**, for one repository or an
+organization, reporting drift or what it could not check. The
+GitHub comparison has the coverage limitations noted above.
 
-- a clear format for the charter file,
-- an automatic checker that catches gaps, conflicts, and approval steps that could
-  deadlock,
-- a worked example and a blank template to start from.
-
-**AgenRACI does not run your team — yet.** It doesn't (today) intercept actions or
-enforce approvals at the moment they happen. Tools like LangGraph, CrewAI, and
-HumanLayer already handle *running* agents and pausing them for sign-off. AgenRACI
-sits one level up and answers what they don't: *on this specific team, who is
-allowed to do what, and who breaks a tie.* Turning the charter into live, enforced
-approvals is the next milestone on the roadmap — not a claim about today.
+It does not intercept actions or enforce approvals at runtime. Generated agent
+instructions are guidance; GitHub configuration scaffolds require human review.
+Runtime connectors are deferred until real usage establishes a need.
 
 ## The gap we fill
 
@@ -226,19 +252,22 @@ matches what the charter declares:
           charter: charter.yaml          # path to your charter
           repo: ${{ github.repository }} # OWNER/REPO (default)
           branch: main                   # protected branch (default)
+          token: ${{ secrets.ADMIN_PAT }} # default: the workflow token (see below)
+          allow-incomplete: "false"      # "true" passes an incomplete check with a warning
           python-version: "3.12"         # Python version (default)
 ```
 
 This Action runs `agenraci verify --target github` against your repo's live
-branch protection and CODEOWNERS. It exits 1 if the repo drifts from the
-charter (for example, a required approver was removed from CODEOWNERS), and
-exits 0 if the branch enforces at least what the charter declares. The
-charter is a **floor**: a repo whose protection is *stricter* than the
-minimum the charter requires still passes. A gated action whose accountable
-role has no human member is reported as `unenforceable` — GitHub code owners
-must be human — neither pass nor fail.
+branch protection and CODEOWNERS. Each gated action with a `github` mapping is judged
+`verified`, `drift` or `incomplete`; one with `github: none` is listed as
+`not-applicable`. It fails on drift (for example, a CODEOWNERS rule lets someone the
+charter doesn't allow approve the action's paths) and on an incomplete check (a
+guarantee could not be established, such as a gate whose approver role has no human
+member, since GitHub code owners must be people). See the limitations above.
 
-Exit codes: `0` = clean, `1` = drift, `2` = could-not-check.
+Exit codes: `0` = verified (or nothing to verify), `1` = drift, `2` = incomplete or
+could-not-check. `allow-incomplete: "true"` turns an incomplete `2` into `0` with a
+warning; it never hides drift and never passes could-not-check.
 
 **Scope reminder.** The verify Action is read-only. It never POSTs to GitHub
 and never intercepts or enforces actions at runtime. It tells you whether
@@ -246,17 +275,12 @@ drift exists; it does not fix it.
 
 **Auth caveat.** Reading live branch protection via `gh api` requires admin
 permission on the repo. The default `GITHUB_TOKEN` usually does **not** have
-it, so an out-of-the-box run typically exits 2 (could-not-check), not 1
-(drift). To get a real drift check, supply an admin-scoped token (for example
-a PAT stored as a repository secret):
+it, so an out-of-the-box run typically exits 2 (incomplete), not 1
+(drift). To get a real drift check, pass an admin-scoped token (for example
+a PAT stored as a repository secret) in the `token` input, as in the snippet above.
 
-```yaml
-        env:
-          GH_TOKEN: ${{ secrets.ADMIN_PAT }}
-```
-
-Without that token, `continue-on-error: true` prevents a spurious could-not-check
-exit from turning the build red and being misread as a charter violation. This
+Without that token, `continue-on-error: true` prevents an exit 2 from turning the
+build red and being misread as a charter violation. This
 is exactly what AgenRACI's own dogfood `verify` job does.
 
 For a step-by-step walkthrough of the full compile → apply → verify loop (with
@@ -316,26 +340,19 @@ agenraci/
 
 ## Roadmap
 
-- **v0.1 — write it and check it.** The charter format, the checker (R1–R6) with
-  `validate --explain` plain-language fixes, worked examples (the Autopilot
-  flagship + others), a template, a GitHub Action, and a pre-commit hook.
-- **v0.2 — GitHub enforcement loop.** ← you are here. `agenraci verify --target
-  github` checks a live repo's branch protection and CODEOWNERS against the charter
-  and fails CI on drift — offline `--settings` mode (#60) and live `--repo` mode
-  via `gh api` (#61). The companion `verify` GitHub Action (#62) drops into any
-  workflow in two lines (dogfooded here; live branch-protection reads need admin
-  scope, so the dogfood job uses `continue-on-error`). `agenraci compile --target
-  github` (#63) now also emits a directly-applyable classic branch-protection PUT
-  JSON, a ready-to-run `gh api` command, and a verify round-trip step — closing the
-  compile → apply → verify loop. A step-by-step cookbook (#65) walks the whole loop
-  end-to-end. Still no runtime interception — verify, don't intercept.
-- **v0.3 — first runtime connector.** A working HumanLayer connector that turns
-  charter gates into real approval pauses, plus a richer authority graph beyond
-  gate `escalate_to` edges (standing veto relations).
-- **v0.4 — LangGraph connector** + a small web view that renders the chart so
-  non-engineers can read it.
-- **v0.5 — author ergonomics.** Inline checker findings in an editor, and a
-  reference mode that explains any rule on demand.
+- **Shipped:** charter validation (R1–R6), Claude Code and GitHub configuration
+  generation, live/offline GitHub verification, and org-wide scanning in v0.2.1. In
+  v0.3.0: the [verification contract](docs/verification-contract.md), path-by-path
+  approval checks, bypass evidence, `incomplete` results instead of silent passes,
+  corrected auto-merge handling, and a reproducible
+  [approval-gap walkthrough](docs/demo/approval-gap/).
+- **Next round:** run three maintainer trials and decide on further investment from
+  what they show.
+- **Deferred:** runtime connectors, GitLab, dashboards, and broader governance features.
+  Further investment depends on useful findings and retained usage.
+
+The [active plan](PLAN.md) contains issues, dependencies, acceptance criteria, and
+investment decision rules. No later versions or dates are committed.
 
 ## FAQ
 
